@@ -1,260 +1,153 @@
-name: Publish benchmark retry fix
+name: Publish verified reference benchmark results
 on:
   push:
     branches:
       - transfer/reference-retry-607
-  workflow_dispatch:
 permissions:
-  contents: write
+  contents: read
 jobs:
-  publish:
+  validate-and-publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 12
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
-      - name: Apply reviewed retry patch to existing benchmark branch
-        shell: bash
+      - name: Apply exact reviewed patch to existing branch
         run: |
           set -euo pipefail
           git fetch origin benchmark/607-reference-run
-          test "$(git rev-parse FETCH_HEAD)" = 57c446a969463d67120e59ce8d7e9bbc852e32fa
-          git checkout -b benchmark-retry-607 FETCH_HEAD
+          test "$(git rev-parse FETCH_HEAD)" = 0b223294e9a7bcbb89e1548cd2dc5eb5fce63d25
+          git checkout -b docforum-results-607 FETCH_HEAD
           git config user.name justkiki1
           git config user.email 196842849+justkiki1@users.noreply.github.com
-          cat > /tmp/benchmark-retry.patch <<'BENCHMARK_607_PATCH'
-          From 8fc9e260f57a479114aa8324c0417542b7d32b75 Mon Sep 17 00:00:00 2001
-          From: justkiki1 <196842849+justkiki1@users.noreply.github.com>
-          Date: Mon, 21 Dec 2026 08:50:07 +0100
-          Subject: [PATCH] fix(load): retry confirmed stale-footprint creation failures
-          
-          ---
-           scripts/load/src/report.ts     |  5 ++--
-           scripts/load/src/retry.test.ts | 51 ++++++++++++++++++++++++++++++++++
-           scripts/load/src/retry.ts      | 37 ++++++++++++++++++++++++
-           scripts/load/src/run.ts        | 43 +++++++++++++++++++++-------
-           4 files changed, 124 insertions(+), 12 deletions(-)
-           create mode 100644 scripts/load/src/retry.test.ts
-           create mode 100644 scripts/load/src/retry.ts
-          
-          diff --git a/scripts/load/src/report.ts b/scripts/load/src/report.ts
-          index 82dfd4a..631fa4b 100644
-          --- a/scripts/load/src/report.ts
-          +++ b/scripts/load/src/report.ts
-          @@ -13,6 +13,7 @@ export interface RunReport {
-             durationMs: number;
-             config: Omit<LoadConfig, "amount"> & { amount: string };
-             phases: PhaseResult[];
-          +  retries: { createPreflight: number; settlePreflight: number; createFootprint: number };
-             failures: {
-               total: number;
-               byClass: Record<string, number>;
-          @@ -54,8 +55,8 @@ export function renderMarkdown(report: RunReport): string {
-               );
-             }
-             lines.push("");
-          -  lines.push("Latency is measured per transaction from submission to confirmed ledger");
-          -  lines.push("inclusion (SDK `signAndSend`), so it includes RPC round trips.");
-          +  lines.push("Latency covers the whole logical operation, including simulation, confirmation and retry waits.");
-          +  lines.push(`Preflight retries: create ${report.retries.createPreflight}, settle ${report.retries.settlePreflight}; confirmed stale-footprint create retries: ${report.retries.createFootprint}.`);
-             lines.push("");
-             lines.push("## Failures");
-             lines.push("");
-          diff --git a/scripts/load/src/retry.test.ts b/scripts/load/src/retry.test.ts
-          new file mode 100644
-          index 0000000..f5d8cd0
-          --- /dev/null
-          +++ b/scripts/load/src/retry.test.ts
-          @@ -0,0 +1,51 @@
-          +import assert from "node:assert/strict";
-          +import test from "node:test";
-          +import type { rpc } from "@stellar/stellar-sdk";
-          +import { isConfirmedFootprintFailure, retryFootprintFailure } from "./retry.js";
-          +
-          +const diagnostic = "trying to access contract data key outside of the footprint";
-          +const result = (status: string, content: string) => ({
-          +  status, resultMetaXdr: { toXDR: () => Buffer.from(content) },
-          +}) as unknown as rpc.Api.GetTransactionResponse;
-          +
-          +test("only a confirmed stale-footprint failure is eligible", () => {
-          +  assert.equal(isConfirmedFootprintFailure(result("FAILED", diagnostic)), true);
-          +  assert.equal(isConfirmedFootprintFailure(result("FAILED", "contract rejection")), false);
-          +  assert.equal(isConfirmedFootprintFailure(result("SUCCESS", diagnostic)), false);
-          +  assert.equal(isConfirmedFootprintFailure(result("NOT_FOUND", diagnostic)), false);
-          +});
-          +
-          +test("a confirmed rollback retries and measures the wait", async () => {
-          +  let attempts = 0;
-          +  let retries = 0;
-          +  let waits = 0;
-          +  const value = await retryFootprintFailure(
-          +    async () => { if (++attempts < 3) throw new Error("failed"); return 42; },
-          +    async () => true,
-          +    () => { retries++; },
-          +    async () => { waits++; },
-          +  );
-          +  assert.deepEqual([value, attempts, retries, waits], [42, 3, 2, 2]);
-          +});
-          +
-          +test("unconfirmed result never resubmits", async () => {
-          +  let attempts = 0;
-          +  const error = new Error("unknown outcome");
-          +  await assert.rejects(retryFootprintFailure(
-          +    async () => { attempts++; throw error; },
-          +    async () => false,
-          +    () => assert.fail("must not retry"),
-          +  ), error);
-          +  assert.equal(attempts, 1);
-          +});
-          +
-          +test("retry budget is bounded", async () => {
-          +  let attempts = 0;
-          +  await assert.rejects(retryFootprintFailure(
-          +    async () => { attempts++; throw new Error("stale"); },
-          +    async () => true,
-          +    () => {},
-          +    async () => {},
-          +  ), /stale/);
-          +  assert.equal(attempts, 251);
-          +});
-          diff --git a/scripts/load/src/retry.ts b/scripts/load/src/retry.ts
-          new file mode 100644
-          index 0000000..2af8f38
-          --- /dev/null
-          +++ b/scripts/load/src/retry.ts
-          @@ -0,0 +1,37 @@
-          +// Retry only an explicitly confirmed rollback caused by a stale footprint.
-          +// A missing hash, unknown status, unrelated contract rejection, or RPC error
-          +// cannot establish that creation did not occur.
-          +import type { rpc } from "@stellar/stellar-sdk";
-          +
-          +const FOOTPRINT_MESSAGE = "trying to access contract data key outside of the footprint";
-          +const MAX_RETRIES = 250;
-          +
-          +export function isConfirmedFootprintFailure(result: rpc.Api.GetTransactionResponse): boolean {
-          +  if (result.status !== "FAILED") return false;
-          +  // The confirmed metadata encodes the host diagnostic as an XDR string.
-          +  // The exact byte sequence is invariant across transaction metadata versions.
-          +  const diagnostics = [
-          +    ...(result.diagnosticEventsXdr ?? []).map(event => event.toXDR()),
-          +    result.resultMetaXdr.toXDR(),
-          +  ];
-          +  return diagnostics.some(bytes => bytes.includes(Buffer.from(FOOTPRINT_MESSAGE)));
-          +}
-          +
-          +export async function retryFootprintFailure<T>(
-          +  operation: () => Promise<T>,
-          +  confirmedFailure: () => Promise<boolean>,
-          +  onRetry: () => void,
-          +  wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)),
-          +): Promise<T> {
-          +  for (let attempt = 0; ; attempt += 1) {
-          +    try {
-          +      return await operation();
-          +    } catch (error) {
-          +      if (attempt >= MAX_RETRIES || !await confirmedFailure()) throw error;
-          +      onRetry();
-          +      // Jitter spreads the next simulations across ledger boundaries rather
-          +      // than synchronizing all competing channels after a failed ledger.
-          +      await wait(250 + Math.random() * 3_000);
-          +    }
-          +  }
-          +}
-          diff --git a/scripts/load/src/run.ts b/scripts/load/src/run.ts
-          index 65e3f2d..7701a1c 100644
-          --- a/scripts/load/src/run.ts
-          +++ b/scripts/load/src/run.ts
-          @@ -18,6 +18,7 @@
-           // sequence-number contention the issue asks about. Compare against
-           // multi-channel runs to quantify it.
-           import { ChannelAccountPool, EscrowClient, Keypair, SimulationFailure } from "../../../sdk/dist/esm/index.js";
-          +import { isConfirmedFootprintFailure, retryFootprintFailure } from "./retry.js";
-           import { parseConfig } from "./config.js";
-           import { FailureCounter, LatencyRecorder, phaseResult } from "./metrics.js";
-           import { createFundedKeypairs, makeServer, waitForAccounts, waitForRpc } from "./network.js";
-          @@ -71,6 +72,7 @@ async function main(): Promise<void> {
-           
-             const submittedHashes = new Map<string, string>();
-             let diagnosedFailures = 0;
-          +  let footprintRetries = 0;
-             const client = new EscrowClient({
-               contractId: config.contractId,
-               rpcUrl: config.rpcUrl,
-          @@ -112,14 +114,32 @@ async function main(): Promise<void> {
-                   const operationStart = performance.now();
-                   submittedHashes.delete(channel.publicKey());
-                   try {
-          -          const { escrowId } = await withPreflightRetry(() => client.createEscrow({
-          -            payer: channel,
-          -            payee: payees[index % payees.length]!.publicKey(),
-          -            token: config.token,
-          -            amount: config.amount,
-          -            conditionRef: `load-${runId}-${index}`,
-          -            releaser: channel.publicKey(),
-          -          }));
-          +          const { escrowId } = await retryFootprintFailure(
-          +            () => {
-          +              // Each attempt must track a fresh hash; a previous FAILED
-          +              // transaction is not evidence that this attempt failed.
-          +              submittedHashes.delete(channel.publicKey());
-          +              return withPreflightRetry(() => client.createEscrow({
-          +                payer: channel,
-          +                payee: payees[index % payees.length]!.publicKey(),
-          +                token: config.token,
-          +                amount: config.amount,
-          +                conditionRef: `load-${runId}-${index}`,
-          +                releaser: channel.publicKey(),
-          +              }));
-          +            },
-          +            async () => {
-          +              const hash = submittedHashes.get(channel.publicKey());
-          +              if (!hash) return false;
-          +              try {
-          +                const result = await server.getTransaction(hash);
-          +                return isConfirmedFootprintFailure(result);
-          +              } catch {
-          +                return false;
-          +              }
-          +            },
-          +            () => { footprintRetries += 1; },
-          +          );
-                     createLatency.record(performance.now() - operationStart);
-                     created.push({
-                       escrowId,
-          @@ -162,7 +182,7 @@ async function main(): Promise<void> {
-               else byChannel.set(publicKey, [escrow]);
-             }
-           
-          -  log(`create-phase preflight retries: ${preflightRetries}`);
-          +  log(`create-phase preflight retries: ${preflightRetries}; confirmed footprint retries: ${footprintRetries}`);
-             const createRetries = preflightRetries;
-             log("settle phase starting");
-             const settleStart = performance.now();
-          @@ -201,7 +221,9 @@ async function main(): Promise<void> {
-               phaseResult("settle", created.length, settleLatency, settleDurationMs),
-             ];
-             const passed =
-          -    failures.count <= config.maxFailures && verification.passed && duplicateIds.length === 0;
-          +    failures.count <= config.maxFailures && verification.passed && duplicateIds.length === 0 &&
-          +    created.length === config.escrows && settleLatency.count === config.escrows &&
-          +    verification.checked === config.escrows;
-           
-             const report: RunReport = {
-               startedAt: startedAt.toISOString(),
-          @@ -209,6 +231,7 @@ async function main(): Promise<void> {
-               durationMs: performance.now() - startedMonotonic,
-               config: { ...config, amount: config.amount.toString() },
-               phases,
-          +    retries: { createPreflight: createRetries, settlePreflight: preflightRetries - createRetries, createFootprint: footprintRetries },
-               failures: {
-                 total: failures.count,
-                 byClass: failures.asObject(),
-          -- 
-          2.56.1
-          
-          BENCHMARK_607_PATCH
-          git am /tmp/benchmark-retry.patch
+          base64 -d <<'PATCH_BASE64' | gzip -d > /tmp/update.patch
+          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
+          /S/5LGM22lkAAA==
+          PATCH_BASE64
+          git am /tmp/update.patch
           git diff HEAD^ HEAD --check
+          test "$(git rev-parse 'HEAD^{tree}')" = 9fa453fc4289c659c4bb0438ad833436db188ca4
           git log -1 --format=fuller
-          git push origin HEAD:refs/heads/benchmark/607-reference-run
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 22
+      - run: npm ci --prefix sdk
+      - run: npm run build --prefix sdk
+      - run: npm ci --prefix scripts/load
+      - run: npm run typecheck --prefix scripts/load
+      - run: cd scripts/load && node --import tsx --test src/retry.test.ts
+      - run: node scripts/docs-fragments.mjs check origin/main
+      - name: Verify two complete raw ledger reports
+        run: |
+          python - <<'PYCODE'
+          import json
+          from pathlib import Path
+          for n in (1,20):
+              r=json.loads((Path('docs/performance/reference-2026-12-21')/f'channels-{n}'/'load-report.json').read_text())
+              assert r['config']['channels']==n and r['config']['escrows']==2000
+              assert r['passed'] and r['verification']['checked']==2000
+              assert not r['verification']['mismatches'] and not r['verification']['duplicateIds']
+              assert r['failures']['total']==0 and all(p['attempted']==p['succeeded']==2000 and p['failed']==0 for p in r['phases'])
+          PYCODE
+      - name: Push only validated fast-forward to existing branch
+        run: git push origin HEAD:refs/heads/benchmark/607-reference-run
