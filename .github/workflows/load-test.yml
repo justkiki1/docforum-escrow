@@ -10,6 +10,10 @@ name: Load test (local network)
 on:
   workflow_dispatch:
     inputs:
+      reference_pair:
+        description: "Run both 2,000-escrow reference configurations on this runner"
+        type: boolean
+        default: false
       escrows:
         description: "Escrows to create and settle"
         required: false
@@ -42,7 +46,7 @@ jobs:
   load:
     name: Create + settle at volume, then verify
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: ${{ inputs.reference_pair && 360 || 45 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -119,7 +123,50 @@ jobs:
           npm run build --prefix sdk
           npm ci --prefix scripts/load
 
+      - name: Record benchmark environment
+        run: |
+          set -euo pipefail
+          mkdir -p scripts/load/out
+          {
+            echo "Commit: $(git rev-parse HEAD)"
+            echo "Operating system: $(uname -srvmo)"
+            echo "Runner image: ${ImageOS:-unknown} ${ImageVersion:-unknown}"
+            lscpu
+            free -h
+            docker image inspect stellar/quickstart:latest --format '{{json .RepoDigests}}'
+            stellar --version
+            node --version
+            rustc --version
+          } > scripts/load/out/environment.txt
+
+      - name: Typecheck load harness
+        run: npm run typecheck --prefix scripts/load
+
+      - name: Run paired reference benchmarks
+        if: inputs.reference_pair
+        env:
+          CONTRACT_ID: ${{ steps.deploy.outputs.contract_id }}
+          TOKEN_ID: ${{ steps.deploy.outputs.token_id }}
+        run: |
+          set -euo pipefail
+          # Same runner, quickstart image, contract, CLI, and checkout for both.
+          # Run both even if the first fails, then fail the job if either fails.
+          result=0
+          for channels in 1 20; do
+            npm run load --prefix scripts/load -- \
+              --contract-id "$CONTRACT_ID" \
+              --token "$TOKEN_ID" \
+              --escrows 2000 --channels "$channels" --payees 5 \
+              --amount 1000 --refund-share 0.1 \
+              --rpc-url http://localhost:8000/soroban/rpc \
+              --friendbot-url http://localhost:8000/friendbot \
+              --network-passphrase "$NETWORK_PASSPHRASE" \
+              --out-dir "$GITHUB_WORKSPACE/scripts/load/out/channels-$channels" || result=1
+          done
+          exit "$result"
+
       - name: Run load test
+        if: '!inputs.reference_pair'
         run: |
           set -euo pipefail
           npm run load --prefix scripts/load -- \
@@ -137,9 +184,19 @@ jobs:
       - name: Publish report to the job summary
         if: always()
         run: |
-          if [ -f scripts/load/out/load-report.md ]; then
-            cat scripts/load/out/load-report.md >> "$GITHUB_STEP_SUMMARY"
-          else
+          if [ -f scripts/load/out/environment.txt ]; then
+            printf '## Benchmark environment\n\n```\n' >> "$GITHUB_STEP_SUMMARY"
+            cat scripts/load/out/environment.txt >> "$GITHUB_STEP_SUMMARY"
+            printf '```\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          found=0
+          for report in scripts/load/out/load-report.md scripts/load/out/channels-*/load-report.md; do
+            if [ -f "$report" ]; then
+              cat "$report" >> "$GITHUB_STEP_SUMMARY"
+              found=1
+            fi
+          done
+          if [ "$found" -eq 0 ]; then
             echo "No report was produced — the run failed before writing one." >> "$GITHUB_STEP_SUMMARY"
           fi
 
